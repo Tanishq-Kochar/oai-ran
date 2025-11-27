@@ -930,6 +930,21 @@ void handle_nr_uci_pucch_0_1(module_id_t mod_id, frame_t frame, slot_t slot, con
       LOG_D(NR_MAC,"%4d.%2d bit %d pid %d ack/nack %d\n",frame, slot, harq_bit,pid,harq_value);
       nr_mac_update_pdcch_closed_loop_adjust(sched_ctrl, harq_confidence != 0);
       bool success = harq_value == 0 && harq_confidence == 0;
+      // Add random NACK injection (~20% chance)
+/*#define FORCE_NACK_PROB 2  // percent
+static bool seeded = false;
+if (!seeded) {
+  srand(time(NULL) ^ getpid());
+  seeded = true;
+}
+int random_val = rand() % 100;
+if (random_val < FORCE_NACK_PROB) {
+  success = false;
+  LOG_W(NR_MAC,
+        "[FORCE_NACK] Injected NACK for UE %04x pid=%d at frame=%d slot=%d rand=%d\n",
+       UE->rnti, pid, frame, slot, random_val);
+}
+// --- END FORCE NACK INJECTION PATCH ---*/
       handle_dl_harq(UE, pid, success, nrmac->dl_bler.harq_round_max);
       if (is_ra) {
         bool ue_rejected = nr_check_Msg4_MsgB_Ack(mod_id, frame, slot, UE, success);

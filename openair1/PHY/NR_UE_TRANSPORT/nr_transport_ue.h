@@ -109,6 +109,11 @@ typedef struct {
   bool decodeResult;
   /// Last index of LLR buffer that contains information.
   /// Used for computing LDPC decoder R
+  /////
+   /***  ADD THIS NEW FIELD BELOW ***/
+  uint8_t ack;  // 1 = ACK, 0 = NACK (set by PHY after DLSCH decode)
+  /***  END OF NEW ADDITION ***/
+  //////
   int llrLen;
   /// Number of segments processed so far
   uint32_t processedSegments;

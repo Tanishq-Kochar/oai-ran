@@ -731,6 +731,14 @@ typedef struct NR_mac_stats {
   int pusch_snrx10;
   int deltaMCS;
   int NPRB;
+  
+  // Fields to store old values for calculating differences
+  uint32_t old_dl_num_mac_sdu;
+  uint64_t old_dl_harq_ack;
+  uint64_t old_dl_harq_nack;
+  uint32_t old_ul_num_mac_sdu;
+  uint64_t old_ul_harq_ack;
+  uint64_t old_ul_harq_nack;
 } NR_mac_stats_t;
 
 typedef struct NR_bler_options {
@@ -792,6 +800,7 @@ typedef struct {
   long pdsch_HARQ_ACK_Codebook;
   bool is_redcap;
   NR_RA_t *ra;
+  int data_priority;
 } NR_UE_info_t;
 
 typedef struct {

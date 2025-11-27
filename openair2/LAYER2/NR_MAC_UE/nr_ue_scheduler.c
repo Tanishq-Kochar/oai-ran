@@ -49,6 +49,8 @@
 #include <executables/softmodem-common.h>
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "RRC/NR_UE/L2_interface_ue.h"
+#include "openair1/PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
+#include "openair2/LAYER2/NR_MAC_UE/mac_defs.h"
 
 //#define SRS_DEBUG
 #define verifyMutex(a)                                                \
@@ -1748,9 +1750,43 @@ static void nr_ue_pucch_scheduler(NR_UE_MAC_INST_t *mac, frame_t frame, int slot
     }
 
     // ACKNACK
-    bool any_harq = get_downlink_ack(mac, frame, slot, &pucch[num_res]);
-    if (any_harq)
-      num_res++;
+    //bool any_harq = get_downlink_ack(mac, frame, slot, &pucch[num_res]);
+    //if (any_harq)
+     //num_res++;
+
+     // ACKNACK
+bool any_harq = get_downlink_ack(mac, frame, slot, &pucch[num_res]);
+if (any_harq) {
+  /* Default = ACK. If any MAC HARQ entry indicates a NACK -> send NACK (0). */
+  uint8_t harq_ack_payload = 1; // default = ACK
+
+  for (int hid = 0; hid < NR_MAX_HARQ_PROCESSES; hid++) {
+    NR_UE_DL_HARQ_STATUS_t *dlharq = &mac->dl_harq_info[hid];
+
+    /* Only inspect active entries. 'active' indicates valid HARQ slot/process
+       as defined in mac_defs.h. */
+    if (!dlharq->active)
+      continue;
+
+    /*
+     * Two common fields to check:
+     *  - dlharq->ack (0 -> NACK, 1 -> ACK)  [present in mac_defs.h]
+     *  - dlharq->ack_received (true if ack value was populated)
+     *
+     * We check ack_received to ensure the field was set by PHY decode code,
+     * and check ack==0 for a NACK. Adjust logic if your code uses another flag.
+     */
+    if (dlharq->ack_received && dlharq->ack == 0) {
+      harq_ack_payload = 0; // found at least one NACK
+      LOG_I(NR_MAC, "[UE %d][MAC] Found NACK for HARQ pid %d -> sending NACK (payload=0)\n",
+            mac->ue_id, hid);
+      break;
+    }
+  }
+
+  pucch[num_res].ack_payload = harq_ack_payload;
+  num_res++;
+}
 
     if (num_res == 0)
       return;

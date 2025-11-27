@@ -71,19 +71,55 @@
 
 #define MACSTATSSTRLEN 36256
 
-void *nrmac_stats_thread(void *arg) {
+// Global variable to track if header has been written
+static int write_count = 0;
+static int file1_ready = 0;
+static int file2_ready = 0;
+static int file1_processed = 0;
+static int file1_deleted = 0;
+static int file2_processed = 0;
+static int file2_deleted = 0;
+static int count_to_switch = 1000;
 
+void *nrmac_stats_thread(void *arg) {
   gNB_MAC_INST *gNB = (gNB_MAC_INST *)arg;
 
   char output[MACSTATSSTRLEN] = {0};
   const char *end = output + MACSTATSSTRLEN;
-  FILE *file = fopen("nrMAC_stats.log","w");
+
+  FILE *file = fopen("nrMAC_stats.log", "w");
   if (!file) {
     LOG_W(NR_MAC, "Cannot open nrMAC_stats.log: %d, %s\n", errno, strerror(errno));
     return NULL;
   }
 
+  // File writing implementation
+  FILE *kpi_file1 = NULL, *kpi_file = NULL, *kpi_file2 = NULL;
+  FILE *ctrl_file = NULL;
+  FILE *kpi_filedummy = NULL;
+  kpi_file1 = fopen("/dev/shm/1.csv", "w");
+  kpi_file2 = fopen("/dev/shm/2.csv", "w");
+  kpi_filedummy = fopen("/dev/shm/10.csv", "w");
+  ctrl_file = fopen("/dev/shm/control.json", "w");
+
+  // Write header to both CSV files
+  if (kpi_file1) {
+    fprintf(kpi_file1, "RNTI,NPRB,HARQ DL ACK,HARQ DL NACK,HARQ UL ACK,HARQ UL NACK,PUSCH SNR,Traffic Class, CQI 1TB,CQI 2TB,DL Current RBs,UL Current RBs,DL MAC SDU,UL MAC SDU,DL BLER,UL BLER,DL MCS,UL MCS,Delta MCS,MAC UL Buffer\n");
+    fflush(kpi_file1);
+  }
+  if (kpi_file2) {
+    fprintf(kpi_file2, "RNTI,NPRB,HARQ DL ACK,HARQ DL NACK,HARQ UL ACK,HARQ UL NACK,PUSCH SNR,Traffic Class, CQI 1TB,CQI 2TB,DL Current RBs,UL Current RBs,DL MAC SDU,UL MAC SDU,DL BLER,UL BLER,DL MCS,UL MCS,Delta MCS,MAC UL Buffer\n");
+    fflush(kpi_file2);
+  }
+
+  // Initialize control file with structure for 1.csv and 2.csv
+  if (ctrl_file) {
+    fprintf(ctrl_file, "{\n  \"1.csv\": {\n    \"status\": \"created\"\n  },\n  \"2.csv\": {\n    \"status\": \"created\"\n  }\n}\n");
+    fflush(ctrl_file);
+  }
+
   while (oai_exit == 0) {
+    // --- Full MAC stats ---
     char *p = output;
     NR_SCHED_LOCK(&gNB->sched_lock);
     p += dump_mac_stats(gNB, p, end - p, false);
@@ -99,10 +135,257 @@ void *nrmac_stats_thread(void *arg) {
     p += print_meas_log(&gNB->nr_srs_tpmi_computation_timer, "UL-TPMI computation time", NULL, NULL, p, end - p);
     fwrite(output, p - output, 1, file);
     fflush(file);
-    sleep(1);
     fseek(file,0,SEEK_SET);
+
+    // Open the first file
+    if(write_count < count_to_switch)
+    {
+      kpi_file = kpi_file1;
+    }
+    else if(write_count >= count_to_switch && write_count < (count_to_switch * 2))
+    {
+      kpi_file = kpi_file2;
+    }
+    else
+    {
+      kpi_file = kpi_file1;
+    }
+
+    // Increment write count
+    write_count++;
+
+    // Mark files as ready after count_to_switch iterations
+    if (write_count == count_to_switch && !file1_ready)
+    {
+      file1_ready = 1;
+      // Update control file to mark 1.csv as ready
+      if (ctrl_file)
+      {
+        fclose(ctrl_file);
+        ctrl_file = fopen("/dev/shm/control.json", "w");
+        if (ctrl_file)
+        {
+          fprintf(ctrl_file, "{\n  \"1.csv\": {\n    \"status\": \"ready\"\n  },\n  \"2.csv\": {\n    \"status\": \"created\"\n  }\n}\n");
+          fflush(ctrl_file);
+        }
+      }
+    }
+    else if ((write_count == count_to_switch * 2) && !file2_ready)
+    {
+      file2_ready = 1;
+      // Update control file to mark 2.csv as ready
+      if (ctrl_file)
+      {
+        fclose(ctrl_file);
+        ctrl_file = fopen("/dev/shm/control.json", "w");
+        if (ctrl_file)
+        {
+          fprintf(ctrl_file, "{\n  \"1.csv\": {\n    \"status\": \"%s\"\n  },\n  \"2.csv\": {\n    \"status\": \"ready\"\n  }\n}\n", file1_processed ? "processed" : "ready");
+          fflush(ctrl_file);
+        }
+      }
+    }
+
+    // Check if 1.csv or 2.csv is marked as processed by external application and delete it if so
+    if ((file1_ready && !file1_processed && write_count > count_to_switch) || 
+        (file2_ready && !file2_processed && write_count >= (count_to_switch * 2))) {
+      // Check the control file for the "processed" status
+      FILE *check_ctrl_file = fopen("/dev/shm/control.json", "r");
+      if (check_ctrl_file) {
+        char buffer[1024];
+        size_t bytes_read = fread(buffer, 1, sizeof(buffer) - 1, check_ctrl_file);
+        buffer[bytes_read] = '\0';
+        fclose(check_ctrl_file);
+        
+        // Check if 1.csv is marked as processed
+        if (file1_ready && !file1_processed && write_count > count_to_switch && 
+            //strstr(buffer, "\"1.csv\": {") && strstr(buffer, "\"status\": \"processed\"")) {
+              strstr(buffer, "\"2.csv\": {") && strstr(buffer, "\"status\": \"ready\"")) {
+          file1_processed = 1;
+          file1_deleted = 1;
+          
+          // Close and delete 1.csv
+          if (kpi_file1) {
+            fclose(kpi_file1);
+            kpi_file1 = NULL;
+            remove("/dev/shm/1.csv");
+          }
+        }
+        
+        // Check if 2.csv is marked as processed
+        if (file2_ready && !file2_processed && write_count >= (count_to_switch * 2) && 
+            //strstr(buffer, "\"2.csv\": {") && strstr(buffer, "\"status\": \"processed\"")) {
+            strstr(buffer, "\"1.csv\": {") && strstr(buffer, "\"status\": \"ready\"")) {
+          file2_processed = 1;
+          file2_deleted = 1;
+          
+          // Close and delete 2.csv
+          if (kpi_file2) {
+            fclose(kpi_file2);
+            kpi_file2 = NULL;
+            remove("/dev/shm/2.csv");
+          }
+        }
+      }
+    }
+
+    // Reopen files after they are processed
+    if ((file1_processed && write_count >= (count_to_switch * 2)) || 
+        (file2_processed && file1_ready && !file1_processed)) {
+      // Reset counters and reopen files
+      write_count = 0;
+      file1_ready = 0;
+      file2_ready = 0;
+      file1_processed = 0;
+      file1_deleted = 0;
+      file2_processed = 0;
+      file2_deleted = 0;
+      
+      // Reopen 1.csv
+      if (!kpi_file1) {
+        kpi_file1 = fopen("/dev/shm/1.csv", "w");
+        if (kpi_file1) {
+          fprintf(kpi_file1, "RNTI,NPRB,HARQ DL ACK,HARQ DL NACK,HARQ UL ACK,HARQ UL NACK,PUSCH SNR,Traffic Class, CQI 1TB,CQI 2TB,DL Current RBs,UL Current RBs,DL MAC SDU,UL MAC SDU,DL BLER,UL BLER,DL MCS,UL MCS,Delta MCS,MAC UL Buffer\n");
+          fflush(kpi_file1);
+        }
+      }
+      
+      // Update control file to mark 1.csv as created again
+      if (ctrl_file) {
+        fclose(ctrl_file);
+        ctrl_file = fopen("/dev/shm/control.json", "w");
+        if (ctrl_file) {
+          fprintf(ctrl_file, "{\n  \"1.csv\": {\n    \"status\": \"created\"\n  },\n  \"2.csv\": {\n    \"status\": \"created\"\n  }\n}\n");
+          fflush(ctrl_file);
+        }
+      }
+    }
+    
+    // Reopen 2.csv after it is processed and 1.csv has been used
+    if (file2_processed && file1_processed && write_count >= count_to_switch) {
+      // Reset counters for file2 and reopen it
+      file2_ready = 0;
+      file2_processed = 0;
+      file2_deleted = 0;
+      
+      // Reopen 2.csv
+      if (!kpi_file2) {
+        kpi_file2 = fopen("/dev/shm/2.csv", "w");
+        if (kpi_file2) {
+          fprintf(kpi_file2, "RNTI,NPRB,HARQ DL ACK,HARQ DL NACK,HARQ UL ACK,HARQ UL NACK,PUSCH SNR,Traffic Class, CQI 1TB,CQI 2TB,DL Current RBs,UL Current RBs,DL MAC SDU,UL MAC SDU,DL BLER,UL BLER,DL MCS,UL MCS,Delta MCS,MAC UL Buffer\n");
+          fflush(kpi_file2);
+        }
+      }
+      
+      // Update control file to mark 2.csv as created again
+      if (ctrl_file) {
+        fclose(ctrl_file);
+        ctrl_file = fopen("/dev/shm/control.json", "w");
+        if (ctrl_file) {
+          fprintf(ctrl_file, "{\n  \"1.csv\": {\n    \"status\": \"ready\"\n  },\n  \"2.csv\": {\n    \"status\": \"created\"\n  }\n}\n");
+          fflush(ctrl_file);
+        }
+      }
+    }
+
+    // Reset write_count after count_to_switch * 2 iterations
+    if (write_count >= (count_to_switch * 2)) {
+      write_count = 0;
+    }
+
+    // --- UE KPI ---
+    if (kpi_file) {
+      char kpi_output[8192] = {0};
+      char *kp = kpi_output;
+      const char *kpi_end = kpi_output + sizeof(kpi_output);
+
+      // Lock scheduler and UE list
+      NR_SCHED_LOCK(&gNB->sched_lock);
+      NR_SCHED_LOCK(&gNB->UE_info.mutex);
+
+      UE_iterator(gNB->UE_info.connected_ue_list, UE) {
+        NR_mac_stats_t *stats = &UE->mac_stats;
+        NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
+        
+        // Calculate current values
+        uint64_t current_dl_harq_ack = stats->dl.rounds[0] - stats->dl.errors;
+        uint64_t current_dl_harq_nack = stats->dl.errors;
+        uint32_t current_dl_mac_sdu = stats->dl.num_mac_sdu;
+        uint32_t current_ul_mac_sdu = stats->ul.num_mac_sdu;
+        uint64_t current_ul_harq_ack = stats->ul.rounds[0] - stats->ul.errors;
+        uint64_t current_ul_harq_nack = stats->ul.errors;
+        
+        // Calculate differences
+        uint64_t diff_dl_harq_ack = current_dl_harq_ack - stats->old_dl_harq_ack;
+        uint64_t diff_dl_harq_nack = current_dl_harq_nack - stats->old_dl_harq_nack;
+        uint32_t diff_dl_mac_sdu = current_dl_mac_sdu - stats->old_dl_num_mac_sdu;
+        uint32_t diff_ul_mac_sdu = current_ul_mac_sdu - stats->old_ul_num_mac_sdu;
+        uint64_t diff_ul_harq_ack = current_ul_harq_ack - stats->old_ul_harq_ack;
+        uint64_t diff_ul_harq_nack = current_ul_harq_nack - stats->old_ul_harq_nack;
+        
+        // Store current values as old values for next iteration
+        stats->old_dl_harq_ack = current_dl_harq_ack;
+        stats->old_dl_harq_nack = current_dl_harq_nack;
+        stats->old_dl_num_mac_sdu = current_dl_mac_sdu;
+        stats->old_ul_num_mac_sdu = current_ul_mac_sdu;
+        stats->old_ul_harq_ack = current_ul_harq_ack;
+        stats->old_ul_harq_nack = current_ul_harq_nack;
+        
+        // Write UE KPI data as CSV row (using differences)
+        kp += snprintf(kp, kpi_end - kp,
+                       "%04x,%d,%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%d,%d,%u,%u,%d,%d,%d,%d,%.5f,%.5f,%d,%d,%d,%d\n",
+                       UE->rnti,
+                       stats->NPRB,
+                       diff_dl_harq_ack,
+                       diff_dl_harq_nack,
+                       diff_ul_harq_ack,
+                       diff_ul_harq_nack,
+                       stats->pusch_snrx10,
+                       UE->data_priority,
+                       sched_ctrl->CSI_report.cri_ri_li_pmi_cqi_report.wb_cqi_1tb,
+                       sched_ctrl->CSI_report.cri_ri_li_pmi_cqi_report.wb_cqi_2tb,
+                       stats->dl.current_rbs,
+                       stats->ul.current_rbs,
+                       diff_dl_mac_sdu,
+                       diff_ul_mac_sdu,
+                       sched_ctrl->dl_bler_stats.bler,
+                       sched_ctrl->ul_bler_stats.bler,
+                       sched_ctrl->dl_bler_stats.mcs,
+                       sched_ctrl->ul_bler_stats.mcs,
+                       stats->deltaMCS,
+                       sched_ctrl->estimated_ul_buffer);
+        
+        // Print the differences (optional - for debugging)
+        // LOG_I(NR_MAC, "UE %04x: DL MAC SDU diff: %d, DL HARQ ACK diff: %"PRIu64", DL HARQ NACK diff: %"PRIu64", UL MAC SDU diff: %d\n",
+        //       UE->rnti, diff_dl_mac_sdu, diff_dl_harq_ack, diff_dl_harq_nack, diff_ul_mac_sdu);
+      }
+
+      NR_SCHED_UNLOCK(&gNB->UE_info.mutex);
+      NR_SCHED_UNLOCK(&gNB->sched_lock);
+
+      // Write to file
+      if(kpi_file){
+        fwrite(kpi_output, kp - kpi_output, 1, kpi_file);
+        fflush(kpi_file);
+      }
+      else{
+        LOG_W(NR_MAC, "Cannot write to CSV file: %d, %s\n", errno, strerror(errno));
+      }
+      
+      if(kpi_filedummy){
+        fwrite(kpi_output, kp - kpi_output, 1, kpi_filedummy);
+        fflush(kpi_filedummy);
+      }
+      else{
+        LOG_W(NR_MAC, "Cannot write to CSV file: %d, %s\n", errno, strerror(errno));
+      }
+    }
+
+    usleep(100000);
   }
+
   fclose(file);
+  if (kpi_file) fclose(kpi_file);
   return NULL;
 }
 

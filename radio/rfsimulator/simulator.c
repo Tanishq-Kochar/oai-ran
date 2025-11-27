@@ -1057,6 +1057,71 @@ static int rfsimulator_read(openair0_device *device, openair0_timestamp *ptimest
       }
     }
   }
+   /* === Custom AWGN injection with progressive fading (DL-focused) === */
+  if (num_chanmod_channels == 0) {
+    static int noise_seeded = 0;
+    static double snr_db_current_dl = 5.0;   // starting DL SNR (dB)
+    static double snr_db_current_ul = 15.0;  // starting UL SNR (dB)
+    static int step_count = 0;
+
+    if (!noise_seeded) {
+      srand(time(NULL) ^ getpid());
+      noise_seeded = 1;
+    }
+
+    // Slowly vary SNR every N read cycles
+    step_count++;
+    if (step_count % 100 == 0) {  // roughly every few hundred ms depending on sample rate
+      double snr_delta = ((double)(rand() % 201) - 100.0) / 100.0; // [-1,+1]
+      double fade_speed = 0.5;   // dB change per update
+      snr_db_current_dl += snr_delta * fade_speed;
+      if (snr_db_current_dl < 2.0) snr_db_current_dl = 2.0;
+      if (snr_db_current_dl > 10.0) snr_db_current_dl = 10.0;
+    }
+
+    double snr_db;
+    if (t->role == SIMU_ROLE_SERVER) {
+      snr_db = snr_db_current_ul; // gNB receiving UL — good channel
+    } else {
+      snr_db = snr_db_current_dl; // UE receiving DL — fading channel
+    }
+
+    double snr_linear = pow(10.0, snr_db / 10.0);
+
+    // Compute average signal power
+    double avg_signal_power = 0.0;
+    long total_samples = (long)nsamps * (long)nbAnt;
+    for (int a = 0; a < nbAnt; a++) {
+      sample_t *out = (sample_t *)samplesVoid[a];
+      for (int i = 0; i < nsamps; i++) {
+        avg_signal_power += (out[i].r * out[i].r + out[i].i * out[i].i);
+      }
+    }
+    if (total_samples > 0)
+      avg_signal_power /= (double)total_samples;
+    else
+      avg_signal_power = 1.0;
+
+    // Desired noise power
+    double desired_noise_power = avg_signal_power / snr_linear;
+    double noise_std = sqrt(desired_noise_power / 2.0);
+
+    // Inject AWGN
+    for (int a = 0; a < nbAnt; a++) {
+      sample_t *out = (sample_t *)samplesVoid[a];
+      for (int i = 0; i < nsamps; i++) {
+        out[i].r += (short)(noise_std * gaussZiggurat(0.0, 1.0));
+        out[i].i += (short)(noise_std * gaussZiggurat(0.0, 1.0));
+      }
+    }
+
+    if (step_count % 200 == 0) {
+      LOG_I(HW, "Custom AWGN fading: role=%s, SNR_DL=%.1f dB, SNR_UL=%.1f dB\n",
+            (t->role == SIMU_ROLE_SERVER ? "gNB" : "UE"),
+            snr_db_current_dl, snr_db_current_ul);
+    }
+  }
+  /* === End of custom AWGN injection with fading === */
 
   struct timespec end_time;
   ret = clock_gettime(CLOCK_REALTIME, &end_time);

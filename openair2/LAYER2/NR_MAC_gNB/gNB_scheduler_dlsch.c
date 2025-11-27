@@ -30,6 +30,9 @@
  */
 
 #include "common/utils/nr/nr_common.h"
+#include <pthread.h>
+
+// pthread_mutex_t ue_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 /*MAC*/
 #include "NR_MAC_COMMON/nr_mac.h"
 #include "NR_MAC_gNB/nr_mac_gNB.h"
@@ -42,6 +45,11 @@
 /*Softmodem params*/
 #include "executables/softmodem-common.h"
 #include "../../../nfapi/oai_integration/vendor_ext.h"
+
+/* For file operations */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 ////////////////////////////////////////////////////////
 /////* DLSCH MAC PDU generation (6.1.2 TS 38.321) */////
@@ -588,10 +596,109 @@ static bool allocate_dl_retransmission(module_id_t module_id,
 }
 
 static uint32_t pf_tbs[3][29]; // pre-computed, approximate TBS values for PF coefficient
+// Structure to hold UE RNTI and netscore
+typedef struct {
+  uint16_t rnti;
+  float netscore;
+} ue_netscore_t;
+
 typedef struct UEsched_s {
-  float coef;
-  NR_UE_info_t * UE;
+float coef;
+NR_UE_info_t * UE;
 } UEsched_t;
+
+// Function to check if 1.csv or 2.csv is in processed state
+// and update the status to 'created' for processed files
+static int is_csv_processed() {
+  FILE *ctrl_file = fopen("/dev/shm/control.json", "r");
+  if (!ctrl_file) {
+      return 0; // File not found or error
+  }
+
+  char buffer[1024];
+  size_t bytes_read = fread(buffer, 1, sizeof(buffer) - 1, ctrl_file);
+  buffer[bytes_read] = '\0';
+  fclose(ctrl_file);
+
+  int processed = 0;
+  
+  // Check if either 1.csv or 2.csv is marked as processed
+  if (strstr(buffer, "\"1.csv\": {") && strstr(buffer, "\"status\": \"processed\"")) {
+      processed = 1;
+      // Update 1.csv status to 'created'
+      ctrl_file = fopen("/dev/shm/control.json", "w");
+      if (ctrl_file) {
+          // Replace "processed" with "created" for 1.csv
+          char *pos = strstr(buffer, "\"1.csv\": {");
+          if (pos) {
+              char *status_pos = strstr(pos, "\"status\": \"processed\"");
+              if (status_pos) {
+                  memcpy(status_pos + 11, "created\"", 8);
+              }
+          }
+          fwrite(buffer, 1, strlen(buffer), ctrl_file);
+          fclose(ctrl_file);
+      }
+  }
+  
+  if (strstr(buffer, "\"2.csv\": {") && strstr(buffer, "\"status\": \"processed\"")) {
+      processed = 1;
+      // Update 2.csv status to 'created'
+      ctrl_file = fopen("/dev/shm/control.json", "w");
+      if (ctrl_file) {
+          // Replace "processed" with "created" for 2.csv
+          char *pos = strstr(buffer, "\"2.csv\": {");
+          if (pos) {
+              char *status_pos = strstr(pos, "\"status\": \"processed\"");
+              if (status_pos) {
+                  memcpy(status_pos + 11, "created\"", 8);
+              }
+          }
+          fwrite(buffer, 1, strlen(buffer), ctrl_file);
+          fclose(ctrl_file);
+      }
+  }
+
+  return processed;
+}
+
+// Function to read RNTI and netscore from output.txt
+static int read_netscores(ue_netscore_t *netscores, int max_entries) {
+  FILE *file = fopen("/dev/shm/output.txt", "r");
+  if (!file) {
+      return 0; // File not found or error
+  }
+
+  int count = 0;
+  char line[256];
+  while (fgets(line, sizeof(line), file) && count < max_entries) {
+      // Parse RNTI and netscore from line (format: "RNTI,netscore")
+      char *token = strtok(line, ",");
+      if (token) {
+          // Convert RNTI from hex string to uint16_t
+          netscores[count].rnti = (uint16_t)strtol(token, NULL, 16);
+          token = strtok(NULL, ",");
+          if (token) {
+              // Convert netscore to float
+              netscores[count].netscore = strtof(token, NULL);
+              count++;
+          }
+      }
+  }
+
+  fclose(file);
+  return count;
+}
+
+// Function to find netscore for a specific RNTI
+static float get_netscore_for_rnti(ue_netscore_t *netscores, int count, uint16_t rnti) {
+  for (int i = 0; i < count; i++) {
+      if (netscores[i].rnti == rnti) {
+          return netscores[i].netscore;
+      }
+  }
+  return -1.0; // Not found
+}
 
 static int comparator(const void *p, const void *q)
 {
@@ -603,6 +710,51 @@ static int comparator(const void *p, const void *q)
     return -1;
   return 0;
 }
+/*
+void *priority_listener_thread(void *arg){
+  NR_UE_info_t **UE_list = (NR_UE_info_t **)arg;
+  while(1){
+    FILE *fp = fopen("/tmp/priority_cmd.txt","r");
+    FILE *out = fopen("/tmp/print.txt","w");
+    if(out != NULL){
+      fprintf(out,"---------- UE LIST ----------\n");
+      UE_iterator(UE_list, UE){
+          if(UE){
+            fprintf(out,"UE RNTI : 0x%04x | Priority : %d\n", UE->rnti, UE->data_priority);
+          }
+        }
+      fprintf(out,"-----------------------------\n");
+      fclose(out);
+    }
+    if(fp != NULL){
+      int rnti_hex, new_priority;
+
+      if(fscanf(fp,"%x %d", &rnti_hex, &new_priority) == 2){
+        // pthread_mutex_lock(&ue_list_mutex);
+        
+        UE_iterator(UE_list, UE){
+          if(UE->rnti == rnti_hex){
+            UE->data_priority = new_priority;
+            FILE *resp = fopen("/tmp/priority_cmd_response.txt", "w");
+            if(resp!=NULL){
+              fprintf(resp,"[CMD] Set priority of RNTI=0x%04x to %d\n", rnti_hex, new_priority);
+              fclose(resp);
+            }
+            printf("[CMD] Set priority of RNTI=0x%04x to %d\n", rnti_hex, new_priority);
+            break;
+          }
+        }
+        // pthread_mutex_unlock(&ue_list_mutex);
+      }
+
+      fclose(fp);
+      remove("/tmp/priority_cmd.txt");
+    }
+    sleep(1);
+  }
+  return NULL;
+}
+  */
 
 static void pf_dl(module_id_t module_id,
                   frame_t frame,
@@ -613,6 +765,7 @@ static void pf_dl(module_id_t module_id,
                   int n_rb_sched[num_beams])
 {
   gNB_MAC_INST *mac = RC.nrmac[module_id];
+
   NR_ServingCellConfigCommon_t *scc=mac->common_channels[0].ServingCellConfigCommon;
   // UEs that could be scheduled
   UEsched_t UE_sched[MAX_MOBILES_PER_GNB + 1] = {0};
@@ -622,6 +775,16 @@ static void pf_dl(module_id_t module_id,
   int numUE = 0;
   int CC_id = 0;
   int slots_per_frame = mac->frame_structure.numb_slots_frame;
+
+  // Check if CSV files are in processed state
+  int csv_processed = is_csv_processed();
+  
+  // If CSV files are processed, read netscores from output.txt
+  ue_netscore_t netscores[MAX_MOBILES_PER_GNB];
+  int netscore_count = 0;
+  if (csv_processed) {
+      netscore_count = read_netscores(netscores, MAX_MOBILES_PER_GNB);
+  }
 
   /* Loop UE_info->list to check retransmission */
   UE_iterator(UE_list, UE) {
@@ -701,7 +864,20 @@ static void pf_dl(module_id_t module_id,
                                     0 /* N_PRB_oh, 0 for initialBWP */,
                                     0 /* tb_scaling */,
                                     sched_pdsch->nrOfLayers) >> 3;
-      float coeff_ue = (float) tbs / UE->dl_thr_ue;
+      float coeff_ue;
+      if (csv_processed) {
+          // Use netscore for coefficient when CSV files are processed
+          float netscore = get_netscore_for_rnti(netscores, netscore_count, UE->rnti);
+          if (netscore >= 0) {
+              coeff_ue = netscore; // Use netscore as coefficient
+          } else {
+              // If netscore not found for this UE, fall back to original coefficient
+              coeff_ue = (float) tbs / UE->dl_thr_ue;
+          }
+      } else {
+          // Use original coefficient calculation when CSV files are not processed
+          coeff_ue = (float) tbs / UE->dl_thr_ue;
+      }
       LOG_D(NR_MAC, "[UE %04x][%4d.%2d] b %d, thr_ue %f, tbs %d, coeff_ue %f\n",
             UE->rnti,
             frame,
@@ -718,6 +894,22 @@ static void pf_dl(module_id_t module_id,
   }
 
   qsort(UE_sched, numUE, sizeof(UEsched_t), comparator);
+  
+// ----------------------------CHECK------------------------------------
+  // printf("CurrUE %d \n",curUE);
+  // UEsched_t *ite = UE_sched;
+  // int count=0;
+  // printf("----------------------------CHECK------------------------------------\n");
+  // while(ite->UE != NULL){
+  //   printf("rnti %04x, Coef %f   ",ite->UE->rnti,ite->coef);
+  //   ite++;
+  //   count++;
+  // }
+  // printf("Count %d \n",count);
+  // printf("\n");
+  // printf("-----------------------------END-------------------------------------\n");
+
+//-------------------------------END------------------------------------
   UEsched_t *iterator = UE_sched;
 
   const int min_rbSize = 5;
@@ -1375,6 +1567,7 @@ void nr_schedule_ue_spec(module_id_t module_id,
 
       /* save retransmission information */
       harq->sched_pdsch = *sched_pdsch;
+
       /* save which time allocation has been used, to be used on
        * retransmissions */
       harq->sched_pdsch.time_domain_allocation = sched_pdsch->time_domain_allocation;

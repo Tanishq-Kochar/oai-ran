@@ -37,6 +37,7 @@
 #include "common/utils/nr/nr_common.h"
 #include "openair1/PHY/TOOLS/phy_scope_interface.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/nfapi_nr_interface.h"
+//#include "openair2/LAYER2/NR_MAC_UE/mac_defs.h"
 
 static extended_kpi_ue kpiStructure = {0};
 
@@ -239,6 +240,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
     }
   }
 
+
   int ret_decoder = phy_vars_ue->nrLDPC_coding_interface.nrLDPC_coding_decoder(&slot_parameters);
 
   if (ret_decoder != 0) {
@@ -282,7 +284,7 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
     kpiStructure.nofRBs = dlsch_config->number_rbs;
 
     harq_process->decodeResult = harq_process->processedSegments == harq_process->C;
-
+    
     if (harq_process->decodeResult && harq_process->C > 1) {
       /* check global CRC */
       int A = dlsch->dlsch_config.TBS;
@@ -324,6 +326,12 @@ void nr_dlsch_decoding(PHY_VARS_NR_UE *phy_vars_ue,
       dlsch->last_iteration_cnt = dlsch->max_ldpc_iterations;
       UEdumpScopeData(phy_vars_ue, proc->nr_slot_rx, proc->frame_rx, "DLSCH_NACK");
     }
+     /* === BEGIN: Export ACK/NACK result to HARQ for upper layers === */
+    harq_process->ack = harq_process->decodeResult ? 1 : 0;  // 1 = ACK, 0 = NACK
+    LOG_I(PHY, "[%d.%d][UE PHY] DLSCH harq_pid=%d ACK=%d (decodeResult=%d)\n",
+          proc->frame_rx, proc->nr_slot_rx,
+          harq_pid, harq_process->ack, harq_process->decodeResult);
+    /* === END === */
 
     uint8_t dmrs_Type = dlsch_config->dmrsConfigType;
     uint8_t nb_re_dmrs;
